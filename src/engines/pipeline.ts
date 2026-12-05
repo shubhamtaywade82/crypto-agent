@@ -169,6 +169,37 @@ const gatherMarketContext = async (
   circuit: Parameters<typeof detectSetups>[2]
 ): Promise<MarketContext> => streamContext(deps, symbol, circuit) ?? (await restContext(deps, symbol, circuit));
 
+const evaluateAndStage = async (
+  deps: PipelineDeps,
+  symbol: string,
+  portfolio: Awaited<ReturnType<typeof refreshPortfolio>>,
+  circuit: ReturnType<typeof deriveCircuitState>
+): Promise<PipelineTrace> => {
+  const { mtf, setups } = await gatherMarketContext(deps, symbol, circuit);
+  const state = mtf.state;
+  if (setups.length === 0) {
+    const rejectedSetup = bestRejectedSetup(mtf, deps.limits, circuit) ?? undefined;
+    return {
+      symbol, ranAt: Date.now(), status: 'NO_SETUPS', regime: state.regime, state, setups, rejectedSetup,
+    };
+  }
+  const base: PipelineTrace = {
+    symbol, ranAt: Date.now(), status: 'NO_SETUPS', regime: state.regime, state, setups,
+  };
+
+  const evidence = deps.getEvidence ? await deps.getEvidence(symbol) : undefined;
+  const analysis = await deps.analyze(state, evidence);
+  const outcome = await deps.strategize({
+    state, analysis, setups,
+    portfolio, lessons: deps.getLessons?.() ?? [], evidence,
+  });
+  const withOutcome: PipelineTrace & { outcome: StrategyOutcome } = { ...base, analysis, outcome };
+
+  if (outcome.action === 'WAIT') return { ...withOutcome, status: 'WAIT' };
+  if (outcome.action === 'EXIT') return { ...withOutcome, status: 'EXIT_SIGNALLED' };
+  return await stageExecution(deps, { trace: withOutcome, state, outcome, setups, portfolio });
+};
+
 export const runTradingPipeline = async (
   deps: PipelineDeps,
   symbol: string
@@ -180,29 +211,7 @@ export const runTradingPipeline = async (
     }
     const portfolio = await refreshPortfolio(deps, symbol);
     const circuit = deriveCircuitState(portfolio.dailyLossPercent, portfolio.drawdownPercent, portfolio.lossStreak, deps.limits);
-    const { mtf, setups } = await gatherMarketContext(deps, symbol, circuit);
-    const state = mtf.state;
-    if (setups.length === 0) {
-      const rejectedSetup = bestRejectedSetup(mtf, deps.limits, circuit) ?? undefined;
-      return {
-        symbol, ranAt: Date.now(), status: 'NO_SETUPS', regime: state.regime, state, setups, rejectedSetup,
-      };
-    }
-    const base: PipelineTrace = {
-      symbol, ranAt: Date.now(), status: 'NO_SETUPS', regime: state.regime, state, setups,
-    };
-
-    const evidence = deps.getEvidence ? await deps.getEvidence(symbol) : undefined;
-    const analysis = await deps.analyze(state, evidence);
-    const outcome = await deps.strategize({
-      state, analysis, setups,
-      portfolio, lessons: deps.getLessons?.() ?? [], evidence,
-    });
-    const withOutcome: PipelineTrace & { outcome: StrategyOutcome } = { ...base, analysis, outcome };
-
-    if (outcome.action === 'WAIT') return { ...withOutcome, status: 'WAIT' };
-    if (outcome.action === 'EXIT') return { ...withOutcome, status: 'EXIT_SIGNALLED' };
-    return await stageExecution(deps, { trace: withOutcome, state, outcome, setups, portfolio });
+    return await evaluateAndStage(deps, symbol, portfolio, circuit);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     deps.store.append({ type: 'pipeline.error', symbol, payload: { message } });
